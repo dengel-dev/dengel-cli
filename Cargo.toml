@@ -1,0 +1,22 @@
+[package]
+name = "dengel-cli"
+version = "0.5.6"
+edition = "2021"
+license = "Apache-2.0"
+description = "Standalone client for the Dengel Gateway"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "dengel"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23"
+clap = { version = "4", default-features = false, features = ["derive", "help", "std", "usage", "error-context"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
+ring = "0.17"
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
+url = "2"
