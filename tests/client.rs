@@ -325,6 +325,31 @@ fn repository_create_uses_explicit_storage_acknowledgment() {
 }
 
 #[test]
+fn repository_create_selects_native_sha256() {
+    let (origin, request) = server("201 Created", "", json!({"data":{"id":"repo-1"}}));
+    let output = cli()
+        .args([
+            "--json",
+            "repo",
+            "create",
+            "--slug",
+            "docs",
+            "--key",
+            "create-docs",
+            "--acknowledge-storage",
+            "--object-format",
+            "sha256",
+        ])
+        .env("DENGEL_GATEWAY_URL", format!("{origin}/v1"))
+        .env("DENGEL_GATEWAY_TOKEN", "fixture-workspace")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let (_, body) = request.join().unwrap();
+    assert_eq!(body["object_format"], "sha256");
+}
+
+#[test]
 fn proposal_verify_and_approve_use_the_selected_proposal_and_existing_panel() {
     for (action, fragment) in [("verify", "checks-heading"), ("approve", "pull-request")] {
         let (origin, request) = server(
@@ -448,14 +473,20 @@ fn credentials_never_follow_redirects() {
         "Location: http://{}/other\r\n",
         destination.local_addr().unwrap()
     );
-    let (url, origin) = server("302 Found", &redirect, Value::Null);
+    let (url, origin) = server(
+        "302 Found",
+        &redirect,
+        json!({"code": "interactive_required"}),
+    );
     let output = cli()
-        .arg("status")
+        .args(["--json", "status"])
         .env("DENGEL_GATEWAY_URL", format!("{url}/v1"))
         .env("DENGEL_GATEWAY_TOKEN", "test")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["code"], "redirect_refused");
     origin.join().unwrap();
     assert!(destination.accept().is_err());
 }
@@ -989,4 +1020,304 @@ esac
     assert_eq!(propose["session"], "claude-session");
     assert!(resumed_headers.starts_with("POST /repo.git/propose?project=project-id "));
     assert_eq!(resumed_body, propose);
+}
+
+#[cfg(unix)]
+mod preflight {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn git(dir: &Fixture, args: &[&str]) -> String {
+        let result = Command::new("git")
+            .current_dir(&dir.0)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?} {:?}", result.stderr);
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    }
+
+    fn repo() -> Fixture {
+        let dir = Fixture::new();
+        git(&dir, &["init", "--object-format=sha1"]);
+        git(&dir, &["config", "user.name", "Guard Test"]);
+        git(&dir, &["config", "user.email", "guard@example.test"]);
+        fs::write(dir.0.join(".gitignore"), "ignored.txt\n").unwrap();
+        fs::write(dir.0.join("shipping.cjs"), "original").unwrap();
+        fs::write(dir.0.join("old.txt"), "old").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-m", "base"]);
+        dir
+    }
+
+    fn run(dir: &Fixture, args: &[&str]) -> std::process::Output {
+        cli()
+            .current_dir(&dir.0)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("DENGEL_GATEWAY_URL", "not a URL")
+            .args(["--json", "guard", "preflight"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn restored_file_does_not_refresh_index_metadata() {
+        let d = repo();
+        git(&d, &["config", "diff.autoRefreshIndex", "true"]);
+        // A new inode with identical content has stale stat data in the index.
+        let path = d.0.join("shipping.cjs");
+        fs::rename(&path, d.0.join(".git/previous")).unwrap();
+        fs::write(&path, "original").unwrap();
+        let index = fs::read(d.0.join(".git/index")).unwrap();
+        let out = run(&d, &["--dry-run"]);
+        assert!(out.status.success());
+        let report = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+        assert_eq!(report["files"], serde_json::json!([]));
+        assert!(
+            fs::read(d.0.join(".git/index")).unwrap() == index,
+            "preview rewrote the Git index"
+        );
+    }
+
+    #[test]
+    fn unchanged_large_binary_does_not_count_against_changed_text_limits() {
+        let d = repo();
+        let data = vec![0u8; 1024 * 1024 + 1];
+        let path = d.0.join("video.bin");
+        fs::write(&path, &data).unwrap();
+        git(&d, &["add", "video.bin"]);
+        git(&d, &["commit", "-m", "binary asset"]);
+        fs::rename(&path, d.0.join(".git/previous")).unwrap();
+        fs::write(&path, &data).unwrap();
+        fs::write(d.0.join("shipping.cjs"), "edited").unwrap();
+        let index = fs::read(d.0.join(".git/index")).unwrap();
+        let out = run(&d, &["--dry-run"]);
+        assert!(out.status.success(), "restored asset blocked the preview");
+        let report = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+        assert_eq!(report["files"].as_array().unwrap().len(), 1);
+        assert_eq!(report["files"][0]["path"], "shipping.cjs");
+        assert_eq!(report["bytes"], 6);
+        assert!(fs::read(d.0.join(".git/index")).unwrap() == index);
+        fs::write(&path, [0u8; 32]).unwrap();
+        assert!(!run(&d, &["--dry-run"]).status.success());
+    }
+
+    #[test]
+    fn authenticated_snapshot_submits_working_bytes_without_git_writes() {
+        let d = repo();
+        let base = git(&d, &["rev-parse", "HEAD"]);
+        git(
+            &d,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/project.git",
+            ],
+        );
+        fs::write(d.0.join("shipping.cjs"), "working bytes").unwrap();
+        fs::write(d.0.join("new.txt"), "selected").unwrap();
+        let refs = git(&d, &["show-ref"]);
+        let index = fs::read(d.0.join(".git/index")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let context = reply(
+            "200 OK",
+            "",
+            json!({"data":{"base":base,"revision":"a".repeat(64),"repository":"example/project","branch":"main"}}),
+        );
+        let result = reply(
+            "200 OK",
+            "",
+            // Independently computed from the four working files, including new.txt.
+            json!({"data":{"id":"run-1","state":"completed","base":base,"revision":"a".repeat(64),
+                "tree":"ef37fa3113ffd33509fb149c3c9b34bd54ba695e063c0283169f940bbbe8a7cb",
+                "coverage":{"approved":1,"attempted":1,"conclusive":1,"passed":1,"regressions":0,
+                "baseline_failed":0,"inconclusive":0,"cases":{ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb":"passed" }}}}),
+        );
+        let handle = thread::spawn(move || {
+            let first = exchange(&listener, &context);
+            let second = exchange(&listener, &result);
+            (first, second)
+        });
+        let output = cli()
+            .current_dir(&d.0)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("DENGEL_GATEWAY_URL", format!("{url}/v1"))
+            .env("DENGEL_GATEWAY_TOKEN", "test-token")
+            .args([
+                "--json",
+                "guard",
+                "preflight",
+                "--project",
+                "p",
+                "--include",
+                "new.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (first, second) = handle.join().unwrap();
+        assert!(first
+            .0
+            .starts_with("GET /v1/github/guard/projects/p/preflights/context "));
+        assert!(second
+            .0
+            .starts_with("POST /v1/github/guard/projects/p/preflights "));
+        assert!(second
+            .0
+            .to_ascii_lowercase()
+            .contains("authorization: bearer test-token"));
+        assert_eq!(second.1["base"], base);
+        assert_eq!(second.1["edits"][0]["path"], "new.txt");
+        assert!(second.1["edits"][0]["old_blob"].is_null());
+        assert_eq!(second.1["edits"][1]["content"], "d29ya2luZyBieXRlcw==");
+        assert_eq!(git(&d, &["show-ref"]), refs);
+        assert_eq!(fs::read(d.0.join(".git/index")).unwrap(), index);
+    }
+
+    #[test]
+    fn read_only_manifest_is_deterministic_and_accounts_for_all_local_layers() {
+        let d = repo();
+        let base = git(&d, &["rev-parse", "HEAD"]);
+        fs::remove_file(d.0.join("old.txt")).unwrap();
+        git(&d, &["commit", "-am", "remove"]);
+        fs::write(d.0.join("shipping.cjs"), "staged").unwrap();
+        fs::write(d.0.join("new file.txt"), "added").unwrap();
+        git(&d, &["add", "."]);
+        fs::write(d.0.join("shipping.cjs"), "working bytes").unwrap();
+        fs::write(d.0.join("ignored.txt"), "ignored").unwrap();
+        fs::write(d.0.join("other.txt"), "untracked").unwrap();
+        let refs = git(&d, &["show-ref"]);
+        let index = fs::read(d.0.join(".git/index")).unwrap();
+        let read = || {
+            let out = run(&d, &["--dry-run", "--base", &base]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("working bytes"));
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        let report = read();
+        assert_eq!(report["base"], base);
+        assert_eq!(report["checks_run"], 0);
+        assert_eq!(report["uploaded"], false);
+        assert_eq!(report["files"][0]["operation"], "add");
+        assert_eq!(report["files"][1]["operation"], "delete");
+        assert_eq!(report["files"][2]["path"], "shipping.cjs");
+        assert_eq!(report["files"][2]["bytes"], 13);
+        assert_eq!(report["excluded_untracked"], json!(["other.txt"]));
+        assert_eq!(report["files"].as_array().unwrap().len(), 3);
+        assert_eq!(report["manifest_sha256"].as_str().unwrap().len(), 64);
+        fs::write(d.0.join("shipping.cjs"), "WORKING BYTES").unwrap();
+        assert_ne!(read()["manifest_sha256"], report["manifest_sha256"]);
+        fs::write(d.0.join("shipping.cjs"), "working bytes").unwrap();
+        assert_eq!(read(), report);
+        assert_eq!(fs::read(d.0.join(".git/index")).unwrap(), index);
+        assert_eq!(git(&d, &["show-ref"]), refs);
+        assert_eq!(
+            fs::read_to_string(d.0.join("shipping.cjs")).unwrap(),
+            "working bytes"
+        );
+    }
+
+    #[test]
+    fn refuses_unsupported_edits_and_never_implicitly_runs_a_check() {
+        let d = repo();
+        assert!(!run(&d, &[]).status.success());
+        assert!(!run(&d, &["--dry-run", "--base", "--help"]).status.success());
+        let target = d.0.join("shipping.cjs");
+        let refused = || {
+            let out = run(&d, &["--dry-run"]);
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
+                "preflight_refused"
+            );
+        };
+        fs::write(&target, [0, 1]).unwrap();
+        refused();
+        fs::write(&target, vec![b'a'; 1_048_577]).unwrap();
+        refused();
+        fs::remove_file(&target).unwrap();
+        symlink("old.txt", &target).unwrap();
+        refused();
+        fs::remove_file(&target).unwrap();
+        fs::write(&target, "original").unwrap();
+        fs::write(d.0.join(".env"), "sensitive").unwrap();
+        git(&d, &["add", ".env"]);
+        refused();
+    }
+
+    #[test]
+    fn refuses_hidden_edits_and_never_truncates_to_the_file_limit() {
+        let d = repo();
+        let dry = || run(&d, &["--dry-run"]);
+        let empty = dry();
+        assert!(empty.status.success());
+        let inventory: Value = serde_json::from_slice(&empty.stdout).unwrap();
+        assert_eq!(inventory["files"], json!([]));
+        assert_eq!(inventory["base"], git(&d, &["rev-parse", "HEAD"]));
+        git(&d, &["update-index", "--assume-unchanged", "shipping.cjs"]);
+        fs::write(d.0.join("shipping.cjs"), "unexpected").unwrap();
+        assert!(!dry().status.success());
+        git(
+            &d,
+            &["update-index", "--no-assume-unchanged", "shipping.cjs"],
+        );
+        for i in 1..=49 {
+            fs::write(d.0.join(format!("case-{i}")), format!("fixture {i}")).unwrap();
+        }
+        git(&d, &["add", "."]);
+        let at_limit = dry();
+        assert!(at_limit.status.success());
+        let inventory: Value = serde_json::from_slice(&at_limit.stdout).unwrap();
+        assert_eq!(inventory["files"].as_array().unwrap().len(), 50);
+        fs::write(d.0.join("over-limit"), "extra").unwrap();
+        git(&d, &["add", "over-limit"]);
+        let over = dry();
+        assert!(!over.status.success());
+        assert!(over.stdout.is_empty());
+    }
+
+    #[test]
+    fn refuses_renames_and_recreated_deletions() {
+        let d = repo();
+        git(&d, &["mv", "old.txt", "moved.txt"]);
+        assert!(!run(&d, &["--dry-run"]).status.success());
+        git(&d, &["rm", "-f", "moved.txt"]);
+        fs::write(d.0.join("old.txt"), "back again").unwrap();
+        assert!(!run(&d, &["--dry-run"]).status.success());
+    }
+
+    #[test]
+    fn preflight_never_invokes_a_custom_clean_filter() {
+        let dir = repo();
+        fs::write(dir.0.join(".gitattributes"), "*.cjs filter=custom\n").unwrap();
+        git(
+            &dir,
+            &[
+                "config",
+                "filter.custom.clean",
+                "touch filter-executed; cat",
+            ],
+        );
+        fs::write(dir.0.join("shipping.cjs"), "changed!").unwrap();
+        let result = run(&dir, &["--dry-run"]);
+        assert!(!dir.0.join("filter-executed").exists());
+        assert!(!result.status.success());
+    }
 }

@@ -91,6 +91,12 @@ pub fn response(result: Result<ureq::http::Response<Body>, ureq::Error>) -> Resu
         Problem::operation("transport_failed", "could not reach the Dengel endpoint")
     })?;
     let status = response.status();
+    if status.is_redirection() {
+        return Err(Problem::operation(
+            "redirect_refused",
+            "the endpoint redirected the request",
+        ));
+    }
     // Read bounded JSON. Treat an oversized or malformed success as an operational error.
     let body: Result<Value, _> = response
         .body_mut()
@@ -119,7 +125,6 @@ pub fn response(result: Result<ureq::http::Response<Body>, ureq::Error>) -> Resu
             .map(str::to_owned)
     });
     let (fallback, message, exit) = match status.as_u16() {
-        300..=399 => ("redirect_refused", "the endpoint redirected the request", 1),
         401 => (
             "unauthenticated",
             "obtain a fresh credential for this endpoint",

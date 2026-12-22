@@ -10,6 +10,57 @@ candidate on the server. Larger diffs and edits the changeset format cannot
 represent use Git push. The JSON result reports `transport` as `write` or
 `push`. The command leaves uncommitted changes out.
 
+## Guard Preflight dry run (source build)
+
+From the repository root, use a client built from this source.
+
+```sh
+dengel guard preflight --dry-run
+dengel --json guard preflight --dry-run --base origin/main
+```
+
+The default base is HEAD. An explicit local ancestor includes committed
+changes since that point. The inventory reads the final tracked working
+files, including staged additions and unstaged edits. Stage new files to
+include them. Other untracked paths appear separately and ignored untracked
+files stay out. The command performs no fetch, upload or behaviour checks.
+Exit zero means the inventory succeeded. A local manifest hash identifies
+the base and listed changes only. It cannot authorize a merge.
+
+This local inventory accepts native SHA-1 and SHA-256 repositories with up to 50 changed files
+and 1 MiB of replacement UTF-8 text. Run from a full checkout without
+submodules, custom Git filters or unresolved conflicts. Unsupported changes
+such as symlinks, detected renames and mode changes stop the dry run.
+The client rejects some sensitive filenames. It does not scan for secrets.
+
+## Quickstart
+
+The `dengel` client is published under [Apache-2.0](LICENSE).
+The [CLI reference](https://dengel.dev/docs/cli) lists the current source
+archive, checksum, and macOS and Linux downloads. For a local Git server,
+use [Dengel Git](https://git.dengel.dev/dengel/dengel-git).
+
+On macOS or Linux, install the public binary and check that it starts:
+
+```sh
+curl -fsSL https://dengel.dev/install.sh | sh -s -- --no-login
+export PATH="$HOME/.local/bin:$PATH"
+dengel --version
+```
+
+With an enabled workspace, connect your terminal and list the workspace runs:
+
+```sh
+dengel login
+dengel status
+```
+
+Check that the browser and terminal show the same approval code and that
+the selected workspace is the one you want. On SSH, use
+`dengel login --no-browser` and open the printed link on your own device.
+An empty run list is expected in a new workspace. Run `dengel logout` to
+revoke this terminal's saved login.
+
 ## Managed Build
 
 Sign in with `dengel login` and approve your workspace in the browser.
@@ -96,7 +147,7 @@ For installation and authentication, see the [CLI guide](https://dengel.dev/docs
 The Gateway and managed Git listener enforce membership, token scopes, funding,
 verification, and human approval.
 
-The source is available under [Apache-2.0](LICENSE). See [NOTICE](NOTICE).
+See [NOTICE](NOTICE) for copyright and attribution.
 
 ## Review an Inbox item from the shell
 
@@ -148,10 +199,13 @@ clone URL:
 
 ```sh
 dengel --json repo create --slug handbook --key create-handbook --acknowledge-storage
+dengel --json repo create --slug handbook-sha256 --key create-handbook-sha256 --object-format sha256 --acknowledge-storage
 dengel --json repo show PROJECT_ID
 dengel --json repo checks PROJECT_ID
 dengel repo configure-checks PROJECT_ID
 ```
+
+Repository creation defaults to SHA-1. Use `--object-format sha256` to opt in on a native EU Git profile that supports it. The client reports the selected format in JSON. Match the repository format when importing or pushing Git history.
 
 Configure checks opens the approved-check editor. In the TUI, open Checks
 and press `o` to reach the same editor.
@@ -183,3 +237,29 @@ or `settings`. Press `w` in the TUI to select these destinations.
 Use `dengel stack review --project PROJECT_ID --stack STACK_ID` to open
 the exact stack for restacking, checks, or landing. In the TUI, select
 a repository, press `l` for Stacks, then press `o` on the selected stack.
+
+### Guard Preflight
+
+From the repository root, inspect local changes without network access using
+`dengel guard preflight --dry-run`. To compare against the approved checks
+for a connected GitHub project, sign in and run
+
+```sh
+dengel --json guard preflight --project PROJECT_ID
+dengel --json guard preflight --project PROJECT_ID --include new-file.txt
+dengel --json guard preflight --project PROJECT_ID --run RUN_ID
+dengel --json guard preflight --project PROJECT_ID --cancel RUN_ID
+```
+
+The client requires the current target commit locally and a matching GitHub
+origin. It uploads changed text only, including explicitly selected untracked
+files. Ignored files are excluded. The client does not fetch, switch branches,
+commit or push. It rejects unsupported modes, paths and binary changes.
+Review your changes before submitting. Local credential screening is limited
+and cannot detect every secret.
+
+The client polls for up to four minutes. Read or cancel a pending run using its
+ID. Exit 0 means all approved cases passed, 1 means a confirmed regression,
+2 means incomplete coverage or baseline failure, and 3 means a request error.
+A passing result applies only to the captured snapshot. Normal PR checks
+remain required.

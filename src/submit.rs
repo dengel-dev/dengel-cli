@@ -30,7 +30,8 @@ pub fn hook_session() -> Result<String, Problem> {
 }
 
 pub fn validate_head(head: &str) -> Result<(), Problem> {
-    if head.len() == 40
+    if matches!(head.len(), 40 | 64)
+        && head.bytes().any(|b| b != b'0')
         && head
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -296,6 +297,12 @@ pub fn run(
     let base = read_ref("refs/heads/main")
         .ok_or_else(|| Problem::refusal("no_main", "the Dengel repository has no main branch"))?;
     validate_head(base)?;
+    if base.len() != head.len() {
+        return Err(Problem::refusal(
+            "object_format_mismatch",
+            "local and remote Git object formats differ",
+        ));
+    }
     if head == base {
         return Ok(json!({ "status": "nothing_to_submit" }));
     }
@@ -341,7 +348,8 @@ pub fn run(
             ) {
                 Ok(answer) => {
                     let commit = answer["commit"].as_str().unwrap_or_default();
-                    if validate_head(commit).is_err()
+                    if commit.len() != head.len()
+                        || validate_head(commit).is_err()
                         || answer["ref"] != write_ref
                         || answer["parent"] != request["parent"]
                         || answer["tree"] != tree.trim()

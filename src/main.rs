@@ -3,6 +3,7 @@ mod git_project;
 mod http;
 mod links;
 mod login;
+mod preflight;
 mod setup;
 mod spec;
 mod submit;
@@ -30,6 +31,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect local changes for Guard.
+    Guard {
+        #[command(subcommand)]
+        action: preflight::Action,
+    },
     /// Print the client version.
     Version,
     /// Approve a workspace in the browser and save a delegated CLI login.
@@ -309,6 +315,9 @@ fn inbox_link(gateway: &Gateway, id: &str) -> Result<url::Url, Problem> {
 }
 
 fn execute(command: Command) -> Result<(Value, u8, bool), Problem> {
+    if let Command::Guard { action } = command {
+        return preflight::execute(action);
+    }
     if let Command::Submit {
         branch: _,
         project,
@@ -513,6 +522,7 @@ fn execute(command: Command) -> Result<(Value, u8, bool), Problem> {
         | Command::Login { .. }
         | Command::Logout
         | Command::Workspace { .. }
+        | Command::Guard { .. }
         | Command::Submit { .. }
         | Command::Tui { .. } => {
             unreachable!()
@@ -527,6 +537,7 @@ fn execute(command: Command) -> Result<(Value, u8, bool), Problem> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let preflight = matches!(cli.command, Command::Guard { .. });
     let version = matches!(cli.command, Command::Version);
     let result = match cli.command {
         Command::Tui { no_browser } => {
@@ -555,6 +566,8 @@ fn main() -> ExitCode {
                     "{}",
                     serde_json::to_string_pretty(&output).expect("JSON value")
                 );
+            } else if preflight {
+                preflight::print(&value);
             } else if version {
                 println!("dengel {}", env!("CARGO_PKG_VERSION"));
             } else if gateway {

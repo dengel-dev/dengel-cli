@@ -2,7 +2,7 @@ use crate::{
     http::{Gateway, Problem},
     links, login, spec,
 };
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use std::{
     thread,
@@ -12,6 +12,21 @@ use url::Url;
 
 const OUTCOME_WAIT: Duration = Duration::from_secs(240);
 const OUTCOME_POLL: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum ObjectFormat {
+    Sha1,
+    Sha256,
+}
+
+impl ObjectFormat {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        }
+    }
+}
 
 #[derive(Subcommand)]
 pub(crate) enum Action {
@@ -26,6 +41,9 @@ pub(crate) enum Action {
         slug: String,
         #[arg(long)]
         name: Option<String>,
+        /// Native Git object format. Defaults to SHA-1.
+        #[arg(long, value_enum)]
+        object_format: Option<ObjectFormat>,
         /// Reuse this key when retrying the same creation request.
         #[arg(long)]
         key: String,
@@ -50,6 +68,7 @@ pub(crate) fn execute(gateway: &Gateway, action: Action) -> Result<(Value, u8, b
         Action::Create {
             slug,
             name,
+            object_format,
             key,
             acknowledge_storage,
         } => {
@@ -59,6 +78,9 @@ pub(crate) fn execute(gateway: &Gateway, action: Action) -> Result<(Value, u8, b
                 "idempotency_key": key,
                 "acknowledge_storage": acknowledge_storage,
             });
+            if let Some(format) = object_format {
+                body["object_format"] = format.name().into();
+            }
             if let Some(name) = name {
                 body["name"] = name.into();
             }
